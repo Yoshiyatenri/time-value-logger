@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>時刻つき数値記録</title>
+<style>
+  :root { --bg:#fff; --fg:#222; --sub:#666; --line:#ddd; --main:#1a73e8; --danger:#d93025; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#1b1b1b; --fg:#eee; --sub:#aaa; --line:#444; --main:#6ea8ff; --danger:#ff7b72; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg);
+         font-family:system-ui, sans-serif; max-width:480px; margin-inline:auto; }
+  h1 { font-size:1.2rem; margin:0 0 12px; }
+  label { display:block; color:var(--sub); font-size:.85rem; margin:12px 0 4px; }
+  input { width:100%; font-size:1.6rem; padding:10px; border:1px solid var(--line);
+          border-radius:8px; background:var(--bg); color:var(--fg); }
+  button { font-size:1.1rem; padding:14px; border-radius:8px; border:1px solid var(--line);
+           background:var(--bg); color:var(--fg); cursor:pointer; }
+  .primary { width:100%; margin-top:16px; background:var(--main); color:#fff; border:none; font-size:1.3rem; }
+  .end { width:100%; margin-top:24px; border-color:var(--danger); color:var(--danger); }
+  #message { min-height:1.4em; margin-top:8px; color:var(--danger); font-size:.9rem; }
+  ul { list-style:none; padding:0; margin:16px 0 0; }
+  li { display:flex; justify-content:space-between; padding:12px 8px;
+       border-bottom:1px solid var(--line); font-size:1.2rem; cursor:pointer; }
+  li .t { color:var(--sub); }
+  dialog { border:1px solid var(--line); border-radius:12px; background:var(--bg); color:var(--fg); width:90%; max-width:420px; }
+  dialog .row { display:flex; gap:8px; margin-top:16px; }
+  dialog .row button { flex:1; }
+</style>
+</head>
+<body>
+<h1>時刻つき数値記録</h1>
+
+<label for="timeInput">時刻（変更できます）</label>
+<input id="timeInput" type="time">
+
+<label for="valueInput">数値</label>
+<input id="valueInput" type="text" inputmode="decimal" autocomplete="off" placeholder="数値を入力">
+
+<button id="addBtn" class="primary">記録</button>
+<div id="message" role="status"></div>
+
+<ul id="list"></ul>
+
+<button id="endBtn" class="end">終了（CSVをダウンロード）</button>
+
+<dialog id="editDialog">
+  <label for="editTime">時刻</label>
+  <input id="editTime" type="time">
+  <label for="editValue">数値</label>
+  <input id="editValue" type="text" inputmode="decimal" autocomplete="off">
+  <div class="row">
+    <button id="editSave" class="primary" style="margin:0">保存</button>
+    <button id="editDelete" style="color:var(--danger)">削除</button>
+    <button id="editCancel">閉じる</button>
+  </div>
+</dialog>
+
+<script>
+// <logic>
+// 数字を2桁にそろえる（7 → "07"）
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+// Date → "HH:MM"
+function formatTime(d) { return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+
+// Date → "YYYY-MM-DD"
+function formatDate(d) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+// 入力文字を数値にする。数値でなければ null
+function parseValue(text) {
+  const t = String(text).trim();
+  if (t === '' || !/^-?\d+(\.\d+)?$/.test(t)) return null;
+  return Number(t);
+}
+
+// 記録一覧 → CSV 文字列（Excel 用に BOM 付き）
+function buildCsv(records) {
+  const lines = ['日付,時刻,数値'];
+  for (const r of records) lines.push(r.date + ',' + r.time + ',' + r.value);
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+// </logic>
+
+// ===== 画面まわり =====
+const STORAGE_KEY = 'timeValueLogger.records';
+const $ = (id) => document.getElementById(id);
+let records = [];
+let storageOk = true;
+let timeTouched = false;   // 時刻を手で変更したか
+let editingId = null;      // 修正中の記録 id
+
+function showMessage(text) { $('message').textContent = text; }
+
+// 保存データを読み込む（localStorage が使えない場合は空で開始）
+function load() {
+  try {
+    records = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+  } catch (e) {
+    storageOk = false;
+    records = [];
+    showMessage('この端末では自動保存が使えません。ブラウザを閉じると記録が消えます。');
+  }
+}
+
+// 記録を保存する
+function save() {
+  if (!storageOk) return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+  } catch (e) {
+    storageOk = false;
+    showMessage('自動保存に失敗しました。ブラウザを閉じると記録が消えます。');
+  }
+}
+
+// 時刻欄を現在時刻にそろえる（手で変更中は触らない）
+function syncTime() {
+  if (!timeTouched) $('timeInput').value = formatTime(new Date());
+}
+
+// 一覧を描画する
+function render() {
+  const ul = $('list');
+  ul.innerHTML = '';
+  for (const r of records) {
+    const li = document.createElement('li');
+    li.innerHTML = '<span class="t"></span><span class="v"></span>';
+    li.querySelector('.t').textContent = r.time;
+    li.querySelector('.v').textContent = r.value;
+    li.addEventListener('click', () => openEdit(r.id));
+    ul.appendChild(li);
+  }
+}
+
+// 記録を追加する
+function addRecord() {
+  const value = parseValue($('valueInput').value);
+  if (value === null) { showMessage('数値を入力してください。'); return; }
+  const time = $('timeInput').value || formatTime(new Date());
+  records.push({ id: Date.now() + Math.random(), date: formatDate(new Date()), time, value });
+  save();
+  render();
+  showMessage('');
+  $('valueInput').value = '';
+  timeTouched = false;
+  syncTime();
+  $('valueInput').focus();
+}
+
+// 修正ダイアログを開く
+function openEdit(id) {
+  const r = records.find((x) => x.id === id);
+  if (!r) return;
+  editingId = id;
+  $('editTime').value = r.time;
+  $('editValue').value = r.value;
+  $('editDialog').showModal();
+}
+
+// 修正を保存する
+function saveEdit() {
+  const value = parseValue($('editValue').value);
+  if (value === null) { $('editValue').focus(); return; }
+  const r = records.find((x) => x.id === editingId);
+  if (r) { r.time = $('editTime').value || r.time; r.value = value; }
+  save();
+  render();
+  $('editDialog').close();
+}
+
+// 記録を削除する
+function deleteEdit() {
+  records = records.filter((x) => x.id !== editingId);
+  save();
+  render();
+  $('editDialog').close();
+}
+
+$('addBtn').addEventListener('click', addRecord);
+$('valueInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addRecord(); });
+$('timeInput').addEventListener('input', () => { timeTouched = true; });
+$('editSave').addEventListener('click', saveEdit);
+$('editDelete').addEventListener('click', deleteEdit);
+$('editCancel').addEventListener('click', () => $('editDialog').close());
+
+// 終了：CSV をダウンロードして記録をクリアする
+function endAndDownload() {
+  if (records.length === 0) { showMessage('記録がありません。'); return; }
+  if (!confirm('終了して CSV をダウンロードします。よろしいですか？')) return;
+  const blob = new Blob([buildCsv(records)], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '記録_' + formatDate(new Date()) + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // モバイル（iOS Safari など）では即時解放だとダウンロードが中断されることがあるため、少し遅らせて解放する
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  records = [];
+  save();
+  render();
+  showMessage('CSV をダウンロードしました。新しい記録を始められます。');
+}
+$('endBtn').addEventListener('click', endAndDownload);
+
+load();
+syncTime();
+render();
+setInterval(syncTime, 10000);
+</script>
+</body>
+</html>
