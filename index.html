@@ -28,6 +28,14 @@
   dialog { border:1px solid var(--line); border-radius:12px; background:var(--bg); color:var(--fg); width:90%; max-width:420px; }
   dialog .row { display:flex; gap:8px; margin-top:16px; }
   dialog .row button { flex:1; }
+  #result { margin-top:16px; padding:12px; border:1px solid var(--line); border-radius:12px; }
+  #result h2 { font-size:1.1rem; margin:0 0 8px; }
+  #resultMsg { min-height:1.4em; font-size:.9rem; color:var(--main); }
+  #resultText { width:100%; font-size:1.1rem; padding:8px; border:1px solid var(--line);
+                border-radius:8px; background:var(--bg); color:var(--fg); }
+  #resultImg { width:100%; margin-top:12px; border:1px solid var(--line); }
+  #result .row { display:flex; gap:8px; margin-top:12px; }
+  #result .row button { flex:1; padding:12px 4px; font-size:1rem; }
 </style>
 </head>
 <body>
@@ -41,10 +49,22 @@
 
 <button id="addBtn" class="primary">記録</button>
 <div id="message" role="status"></div>
+<section id="result" hidden>
+  <h2>終了しました</h2>
+  <div id="resultMsg" role="status"></div>
+  <label for="resultText">コピーした文章</label>
+  <textarea id="resultText" rows="6" readonly></textarea>
+  <img id="resultImg" alt="数値の推移グラフ">
+  <div class="row">
+    <button id="copyBtn">もう一度コピー</button>
+    <button id="jpgBtn">JPGを保存</button>
+    <button id="csvBtn">CSVを保存</button>
+  </div>
+</section>
 
 <ul id="list"></ul>
 
-<button id="endBtn" class="end">終了（CSVをダウンロード）</button>
+<button id="endBtn" class="end">終了（コピー・グラフ・CSV）</button>
 
 <dialog id="editDialog">
   <label for="editTime">時刻</label>
@@ -78,11 +98,88 @@ function parseValue(text) {
   return Number(t);
 }
 
-// 記録一覧 → CSV 文字列（Excel 用に BOM 付き）
+// 小数の計算誤差を丸める（3.5 - 1.2 → 2.3）
+function roundDiff(n) { return Math.round(n * 1e10) / 1e10; }
+
+// 差を符号つきの文字列にする（+1000 / -500 / +0）
+function formatDiff(n) {
+  const r = roundDiff(n);
+  return (r < 0 ? '-' : '+') + Math.abs(r);
+}
+
+// 各記録の「前回との差」「最初との差」。1件目は両方 null
+function calcDiffs(records) {
+  return records.map((r, i) => (i === 0
+    ? { prev: null, first: null }
+    : { prev: roundDiff(r.value - records[i - 1].value), first: roundDiff(r.value - records[0].value) }));
+}
+
+// 投稿用の文章（1記録1行）。時刻は入れない
+//   1件目: 数値 / 2件目: 数値(前回との差) / 3件目以降: 数値(前回との差,最初との差)
+function buildPostLines(records) {
+  const diffs = calcDiffs(records);
+  return records.map((r, i) => {
+    if (i === 0) return String(r.value);
+    if (i === 1) return r.value + '(' + formatDiff(diffs[i].prev) + ')';
+    return r.value + '(' + formatDiff(diffs[i].prev) + ',' + formatDiff(diffs[i].first) + ')';
+  });
+}
+
+// 記録一覧 → CSV 文字列（Excel 用に BOM 付き。1件目の差は空欄）
 function buildCsv(records) {
-  const lines = ['日付,時刻,数値'];
-  for (const r of records) lines.push(r.date + ',' + r.time + ',' + r.value);
+  const diffs = calcDiffs(records);
+  const lines = ['日付,時刻,数値,前回との差,最初との差'];
+  records.forEach((r, i) => {
+    const prev = diffs[i].prev === null ? '' : formatDiff(diffs[i].prev);
+    const first = diffs[i].first === null ? '' : formatDiff(diffs[i].first);
+    lines.push(r.date + ',' + r.time + ',' + r.value + ',' + prev + ',' + first);
+  });
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+// 日付+時刻 → ミリ秒（ローカル時刻）
+function toTimestamp(record) {
+  return new Date(record.date + 'T' + record.time + ':00').getTime();
+}
+
+// 時間目盛りの候補（分）。目盛りの間隔が8個以内になる最小のものを使う
+const TICK_STEPS_MIN = [5, 10, 15, 30, 60, 120, 360, 720, 1440];
+
+// 時刻（ミリ秒）の範囲に、均等な間隔の目盛り位置を返す（ローカル時刻の区切りにそろえる）
+function pickTimeTicks(minMs, maxMs) {
+  if (!(maxMs > minMs)) return [minMs];
+  const span = maxMs - minMs;
+  let step = TICK_STEPS_MIN[TICK_STEPS_MIN.length - 1] * 60000;
+  for (const min of TICK_STEPS_MIN) {
+    if (span / (min * 60000) <= 8) { step = min * 60000; break; }
+  }
+  const off = -new Date(minMs).getTimezoneOffset() * 60000;  // ローカル時刻にそろえる
+  const ticks = [];
+  for (let t = Math.ceil((minMs + off) / step) * step - off; t <= maxMs; t += step) ticks.push(t);
+  return ticks;
+}
+
+// 縦軸の目盛り値（切りのよい刻み）。min === max のときは前後1ずつ広げる
+function valueTicks(min, max) {
+  if (min === max) { min -= 1; max += 1; }
+  const raw = (max - min) / 5;
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / pow;
+  const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * pow;
+  const start = Math.ceil(min / step) * step;
+  const out = [];
+  for (let i = 0; ; i++) {
+    const v = roundDiff(start + i * step);
+    if (v > max + step * 1e-9) break;
+    out.push(v);
+  }
+  return out;
+}
+
+// 目盛りのラベル（日付をまたぐときは月/日つき）
+function formatTickLabel(ms, withDate) {
+  const d = new Date(ms);
+  return (withDate ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' : '') + formatTime(d);
 }
 // </logic>
 
@@ -123,24 +220,26 @@ function syncTime() {
   if (!timeTouched) $('timeInput').value = formatTime(new Date());
 }
 
-// 一覧を描画する
+// 一覧を描画する（各行：時刻 + 投稿文の1行）
 function render() {
   const ul = $('list');
   ul.innerHTML = '';
-  for (const r of records) {
+  const lines = buildPostLines(records);
+  records.forEach((r, i) => {
     const li = document.createElement('li');
     li.innerHTML = '<span class="t"></span><span class="v"></span>';
     li.querySelector('.t').textContent = r.time;
-    li.querySelector('.v').textContent = r.value;
+    li.querySelector('.v').textContent = lines[i];
     li.addEventListener('click', () => openEdit(r.id));
     ul.appendChild(li);
-  }
+  });
 }
 
 // 記録を追加する
 function addRecord() {
   const value = parseValue($('valueInput').value);
   if (value === null) { showMessage('数値を入力してください。'); return; }
+  hideResult();
   const time = $('timeInput').value || formatTime(new Date());
   records.push({ id: Date.now() + Math.random(), date: formatDate(new Date()), time, value });
   save();
@@ -188,26 +287,202 @@ $('editSave').addEventListener('click', saveEdit);
 $('editDelete').addEventListener('click', deleteEdit);
 $('editCancel').addEventListener('click', () => $('editDialog').close());
 
-// 終了：CSV をダウンロードして記録をクリアする
-function endAndDownload() {
-  if (records.length === 0) { showMessage('記録がありません。'); return; }
-  if (!confirm('終了して CSV をダウンロードします。よろしいですか？')) return;
-  const blob = new Blob([buildCsv(records)], { type: 'text/csv;charset=utf-8' });
+// ===== グラフ =====
+// 折れ線グラフを canvas に描く（横軸は実際の時刻に比例）
+function drawChart(canvas, recs) {
+  const W = 1080, H = 720;
+  canvas.width = W;
+  canvas.height = H;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#fff';            // JPG は透明を持てないので白で塗る
+  g.fillRect(0, 0, W, H);
+
+  const ml = 130, mr = 60, mt = 100, mb = 100;   // 余白（左・右・上・下）
+  const ts = recs.map(toTimestamp);
+  const vs = recs.map((r) => r.value);
+
+  // 横軸の範囲：前後に少し余白、最低でも30分
+  const tLo = Math.min(...ts), tHi = Math.max(...ts);
+  const mid = (tLo + tHi) / 2;
+  const half = Math.max((tHi - tLo) * 0.55, 15 * 60000);
+  const x0 = mid - half, x1 = mid + half;
+
+  // 縦軸の範囲：上下に15%の余白
+  let vLo = Math.min(...vs), vHi = Math.max(...vs);
+  const pad = (vHi - vLo) * 0.15 || 1;
+  vLo -= pad;
+  vHi += pad;
+
+  const X = (t) => ml + (t - x0) / (x1 - x0) * (W - ml - mr);
+  const Y = (v) => H - mb - (v - vLo) / (vHi - vLo) * (H - mt - mb);
+  const withDate = recs[0].date !== recs[recs.length - 1].date;
+
+  // タイトル
+  g.fillStyle = '#222';
+  g.font = 'bold 36px sans-serif';
+  g.textAlign = 'left';
+  g.fillText('数値の推移（' + recs[0].date + '）', ml, 55);
+
+  // 縦軸の目盛りと横線
+  g.font = '24px sans-serif';
+  g.textAlign = 'right';
+  g.lineWidth = 1;
+  for (const v of valueTicks(vLo, vHi)) {
+    const y = Y(v);
+    g.strokeStyle = '#ddd';
+    g.beginPath(); g.moveTo(ml, y); g.lineTo(W - mr, y); g.stroke();
+    g.fillStyle = '#666';
+    g.fillText(String(v), ml - 12, y + 8);
+  }
+
+  // 横軸の目盛りと縦線（均等な時間間隔）
+  g.textAlign = 'center';
+  for (const t of pickTimeTicks(x0, x1)) {
+    const x = X(t);
+    g.strokeStyle = '#ddd';
+    g.beginPath(); g.moveTo(x, mt); g.lineTo(x, H - mb); g.stroke();
+    g.fillStyle = '#666';
+    g.fillText(formatTickLabel(t, withDate), x, H - mb + 36);
+  }
+
+  // 枠（左と下の軸）
+  g.strokeStyle = '#444';
+  g.lineWidth = 2;
+  g.beginPath(); g.moveTo(ml, mt); g.lineTo(ml, H - mb); g.lineTo(W - mr, H - mb); g.stroke();
+
+  // 折れ線（記録順）
+  g.strokeStyle = '#1a73e8';
+  g.lineWidth = 4;
+  g.lineJoin = 'round';
+  g.beginPath();
+  recs.forEach((r, i) => {
+    const x = X(ts[i]), y = Y(r.value);
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  });
+  g.stroke();
+
+  // 点と数値
+  g.textAlign = 'center';
+  recs.forEach((r, i) => {
+    const x = X(ts[i]), y = Y(r.value);
+    g.fillStyle = '#1a73e8';
+    g.beginPath(); g.arc(x, y, 8, 0, Math.PI * 2); g.fill();
+    g.fillStyle = '#222';
+    g.font = 'bold 26px sans-serif';
+    g.fillText(String(r.value), x, y - 18);
+  });
+}
+
+// グラフを JPG の Blob にする（失敗したら null）
+function makeJpg(recs) {
+  const canvas = document.createElement('canvas');
+  drawChart(canvas, recs);
+  return new Promise((resolve) => canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92));
+}
+
+// ===== 終了処理・結果画面 =====
+let lastResult = null;   // 直前の終了結果 {text, csv, jpg, imgUrl, dateStr}
+let ending = false;      // 終了処理の実行中フラグ（二重実行防止）
+
+// ファイルとして保存する（Blob とファイル名）
+function downloadBlob(blob, name) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = '記録_' + formatDate(new Date()) + '.csv';
+  a.download = name;
   document.body.appendChild(a);
   a.click();
   a.remove();
   // モバイル（iOS Safari など）では即時解放だとダウンロードが中断されることがあるため、少し遅らせて解放する
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  records = [];
-  save();
-  render();
-  showMessage('CSV をダウンロードしました。新しい記録を始められます。');
 }
+
+// textarea 経由のコピー（clipboard API が使えないときの予備）
+function copyByTextarea(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+// 文字列をクリップボードにコピーする。コピーできたら true になる Promise
+function copyText(text) {
+  // 許可待ちなどで clipboard API が応答しないことがあるため、2秒でタイムアウトして失敗扱いにする
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 2000));
+  const viaApi = (navigator.clipboard && navigator.clipboard.writeText)
+    ? Promise.race([navigator.clipboard.writeText(text).then(() => true, () => false), timeout])
+    : Promise.resolve(false);
+  return viaApi.then((ok) => ok || copyByTextarea(text));
+}
+
+// 結果画面を表示する
+function showResult(copied) {
+  $('resultText').value = lastResult.text;
+  $('resultImg').hidden = !lastResult.imgUrl;
+  if (lastResult.imgUrl) $('resultImg').src = lastResult.imgUrl;
+  $('jpgBtn').hidden = !lastResult.jpg;
+  let msg = copied
+    ? '全行をコピーしました。SNSに貼り付けできます。'
+    : 'コピーできませんでした。「もう一度コピー」を押してください。';
+  if (!lastResult.jpg) msg += ' グラフの作成に失敗しました。';
+  $('resultMsg').textContent = msg;
+  $('result').hidden = false;
+}
+
+// 結果画面を消す
+function hideResult() {
+  if (lastResult && lastResult.imgUrl) URL.revokeObjectURL(lastResult.imgUrl);
+  lastResult = null;
+  $('result').hidden = true;
+}
+
+// 終了：全行コピー → JPG → CSV → 記録クリア → 結果画面
+async function endAndDownload() {
+  if (ending) return;
+  if (records.length === 0) { showMessage('記録がありません。'); return; }
+  if (!confirm('終了します。全行をコピーし、グラフ(JPG)とCSVをダウンロードします。よろしいですか？')) return;
+  ending = true;
+  try {
+    const snapshot = records.slice();
+    const text = buildPostLines(snapshot).join('\n');
+    const csv = buildCsv(snapshot);
+    const dateStr = formatDate(new Date());
+    const copyPromise = copyText(text);   // 操作の直後にコピーを始める（ブラウザの許可のため）
+    let jpg = null;
+    try { jpg = await makeJpg(snapshot); } catch (e) { jpg = null; }
+    const copied = await copyPromise;
+    lastResult = { text, csv, jpg, dateStr, imgUrl: jpg ? URL.createObjectURL(jpg) : null };
+    if (jpg) downloadBlob(jpg, 'グラフ_' + dateStr + '.jpg');
+    downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), '記録_' + dateStr + '.csv');
+    records = [];
+    save();
+    render();
+    showMessage('');
+    showResult(copied);
+  } finally {
+    ending = false;
+  }
+}
+
 $('endBtn').addEventListener('click', endAndDownload);
+$('copyBtn').addEventListener('click', () => {
+  if (!lastResult) return;
+  copyText(lastResult.text).then((ok) => {
+    $('resultMsg').textContent = ok ? 'もう一度コピーしました。' : 'コピーできませんでした。文章を長押ししてコピーしてください。';
+  });
+});
+$('jpgBtn').addEventListener('click', () => {
+  if (lastResult && lastResult.jpg) downloadBlob(lastResult.jpg, 'グラフ_' + lastResult.dateStr + '.jpg');
+});
+$('csvBtn').addEventListener('click', () => {
+  if (lastResult) downloadBlob(new Blob([lastResult.csv], { type: 'text/csv;charset=utf-8' }), '記録_' + lastResult.dateStr + '.csv');
+});
 
 load();
 syncTime();
