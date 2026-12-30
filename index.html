@@ -125,6 +125,12 @@ function buildPostLines(records) {
   });
 }
 
+// コピー用の文章（1記録1行）。投稿文の先頭に時刻をつける  例: 09:10 2000(+1000)
+function buildCopyLines(records) {
+  const lines = buildPostLines(records);
+  return records.map((r, i) => r.time + ' ' + lines[i]);
+}
+
 // 記録一覧 → CSV 文字列（Excel 用に BOM 付き。1件目の差は空欄）
 function buildCsv(records) {
   const diffs = calcDiffs(records);
@@ -450,7 +456,7 @@ async function endAndDownload() {
   ending = true;
   try {
     const snapshot = records.slice();
-    const text = buildPostLines(snapshot).join('\n');
+    const text = buildCopyLines(snapshot).join('\n');
     const csv = buildCsv(snapshot);
     const dateStr = formatDate(new Date());
     const copyPromise = copyText(text);   // 操作の直後にコピーを始める（ブラウザの許可のため）
